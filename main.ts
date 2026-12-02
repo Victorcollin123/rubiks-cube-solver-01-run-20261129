@@ -3,13 +3,19 @@
 // Strategy (all budgets in search nodes, never the clock, so two runs on the same
 // set write the same bytes):
 //   1. Sweep six orientations of the cube (one spin per choice of UD axis) with
-//      Kociemba's two-phase search, keeping the shortest solution it finds
+//      Kociemba's two-phase search, keeping the two shortest solutions it finds
 //      within a fixed node budget per orientation.
 //   2. Polish the best orientation with a larger node budget, accepting only a
 //      strictly shorter solution.
-//   3. Fall back to the two-phase first solution (as the house baseline does)
+//   3. Polish the runner-up orientation too: a different axis can hide a
+//      shorter solution the winner's axis cannot reach in budget.
+//   4. If any polish round improved the best, polish the current best
+//      orientation once more at the new, shorter bound.
+//   5. Fall back to the two-phase first solution (as the house baseline does)
 //      if the sweep finds nothing, so every instance is always answered.
 // Every candidate solution is replayed on the original cube before it is kept.
+// A polish round only ever replaces the best with a strictly shorter solution,
+// so v2's answers are never longer than v1's on any cube.
 //
 // The two-phase search itself is the kit's twophase.mjs (Kociemba's algorithm as
 // cubejs 1.3.2 implements it; MIT, see NOTICE). The orientation machinery below
@@ -127,39 +133,57 @@ function mapMovesBack(moves, rot) {
 function solveCube(facelets) {
   const cube = Cube.fromFacelets(facelets);
   if (cube === null) return null;
-  let best = null;
-  let bestRot = 0;
+  const found = [];
   for (const k of SWEEP_ROTS) {
     const rotated = Cube.fromFacelets(rotateStr(facelets, ROTATIONS[k]));
     if (rotated === null) continue;
     const { moves } = solve(rotated, { maxLength: MAX_LEN, nodes: SWEEP_NODES, first: false });
     if (moves === null) continue;
     const back = mapMovesBack(moves, ROTATIONS[k]);
-    if (cube.clone().apply(back).isSolved() && (best === null || back.length < best.length)) {
-      best = back;
-      bestRot = k;
-    }
+    if (cube.clone().apply(back).isSolved()) found.push({ rot: k, moves: back });
   }
-  if (best === null) {
+  if (found.length === 0) {
     // No orientation found one within budget: the baseline's own first
     // solution, which always exists (optimal is at most 20 moves).
     const { moves } = solve(cube, { maxLength: MAX_LEN, first: true });
     if (moves !== null && cube.clone().apply(moves).isSolved()) {
-      best = moves;
-      bestRot = 0;
+      found.push({ rot: 0, moves });
     }
   }
-  if (best !== null) {
-    // Polish the winning orientation: only a strictly shorter solution may
-    // replace the best, within a fixed node budget.
-    const rotated = Cube.fromFacelets(rotateStr(facelets, ROTATIONS[bestRot]));
-    if (rotated !== null) {
-      const { moves } = solve(rotated, { maxLength: best.length - 1, nodes: POLISH_NODES, first: false });
-      if (moves !== null && moves.length < best.length) {
-        const back = mapMovesBack(moves, ROTATIONS[bestRot]);
-        if (cube.clone().apply(back).isSolved()) best = back;
+  if (found.length === 0) return null;
+  found.sort((a, b) => a.moves.length - b.moves.length);
+  let best = found[0].moves;
+  let bestRot = found[0].rot;
+  // One polish round on an orientation: only a strictly shorter solution may
+  // replace the best. Each round searches at a new, shorter bound (or on a
+  // different orientation), so no round repeats another round's search.
+  const polish = (rot) => {
+    const rotated = Cube.fromFacelets(rotateStr(facelets, ROTATIONS[rot]));
+    if (rotated === null) return false;
+    const { moves } = solve(rotated, { maxLength: best.length - 1, nodes: POLISH_NODES, first: false });
+    if (moves !== null && moves.length < best.length) {
+      const back = mapMovesBack(moves, ROTATIONS[rot]);
+      if (cube.clone().apply(back).isSolved()) {
+        best = back;
+        bestRot = rot;
+        return true;
       }
     }
+    return false;
+  };
+  // Round 1: the winning orientation.
+  let improved = polish(bestRot);
+  // Round 2: the runner-up orientation, when the sweep found one.
+  if (found.length > 1 && found[1].rot !== bestRot) {
+    if (polish(found[1].rot)) improved = true;
+  }
+  // Rounds 3-4: while a polish round improved the best, try again on the
+  // current best orientation at the new, shorter bound (at most two more
+  // rounds, so the node budget per cube stays bounded).
+  let extraRounds = 0;
+  while (improved && extraRounds < 2) {
+    improved = polish(bestRot);
+    extraRounds++;
   }
   return best;
 }
